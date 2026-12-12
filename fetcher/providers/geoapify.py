@@ -26,12 +26,24 @@ the rest of the pipeline still runs.
 
 Unnamed places are skipped: we can't dedup them against named OSM/Overture
 records, so including them would risk the very duplicates we're trying to avoid.
+
+Calls are billed, so results are cached on disk under `.cache/geoapify/`
+(gitignored): the city boundary id for 30 days (it does not change) and each
+full places result for 24 h. A re-run the same day (after a guard refused to
+write, an OSM outage, a crash, …) therefore costs no credits; the weekly refresh
+always gets fresh data. `fetch-stores --no-cache` bypasses it. Cache files never
+contain the API key.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import sys
+import time
 import urllib.parse
+from pathlib import Path
 from typing import Any
 
 from .. import config
@@ -44,6 +56,12 @@ _GEOCODE_ENDPOINT = 'https://api.geoapify.com/v1/geocode/search'
 _LIMIT = 500            # Geoapify per-request (and per-page) maximum
 _MAX_PAGES = 200        # pagination guard: 200 * 500 = 100k places; no city is close
 _TIMEOUT = 60
+
+# On-disk response cache (see module docstring). fetcher/providers/ -> repo root.
+_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / '.cache' / 'geoapify'
+_PLACES_TTL_S = 24 * 3600
+_PLACE_ID_TTL_S = 30 * 24 * 3600
+CACHE_ENABLED = True   # set False by `fetch-stores --no-cache`
 
 # Geoapify dotted category -> canonical type. Verified against the live taxonomy.
 _CATEGORY_TO_TYPE: dict[str, str] = {
@@ -94,24 +112,73 @@ def _classify(categories: list[str]) -> str | None:
     return None
 
 
-_place_id_cache: dict[str, str | None] = {}
+def _cache_path(kind: str, *parts: str) -> Path:
+    """Cache file for a request, named by a hash of its (key-free) parameters."""
+    digest = hashlib.sha256('\x00'.join(parts).encode()).hexdigest()[:24]
+    return _CACHE_DIR / f'{kind}-{digest}.json'
+
+
+def _cache_read(path: Path, ttl_s: float) -> Any | None:
+    """Return the cached JSON value, or None when disabled, absent, stale or corrupt."""
+    if not CACHE_ENABLED:
+        return None
+    try:
+        if time.time() - path.stat().st_mtime > ttl_s:
+            return None
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_write(path: Path, value: Any) -> None:
+    """Store a JSON value atomically. A cache failure must never fail the run."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(value, separators=(',', ':')), encoding='utf-8')
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f'  geoapify: could not write cache ({exc}).', file=sys.stderr)
+
+
+def _short_id(place_id: str) -> str:
+    """Stable 12-hex digest of a Geoapify place_id.
+
+    A raw place_id is ~100 hex characters (it embeds the OSM id and the name), and
+    hex does not compress: on ~3k places it added ~250 KB to food.geojson. The id
+    is only an opaque unique key downstream, so a short digest is enough.
+    """
+    return hashlib.sha1(place_id.encode()).hexdigest()[:12]
 
 
 def _resolve_place_id(query: str, key: str) -> str | None:
-    """Geocode a city name to its Geoapify boundary place_id (cached per run)."""
-    if query in _place_id_cache:
-        return _place_id_cache[query]
+    """Geocode a city name to its Geoapify boundary place_id (cached on disk)."""
+    path = _cache_path('place', query)
+    cached = _cache_read(path, _PLACE_ID_TTL_S)
+    if cached:
+        return cached
     params = {'text': query, 'type': 'city', 'format': 'json', 'limit': '1', 'apiKey': key}
     results = get_json(
         f'{_GEOCODE_ENDPOINT}?{urllib.parse.urlencode(params)}', timeout=_TIMEOUT
     ).get('results', [])
     place_id = results[0].get('place_id') if results else None
-    _place_id_cache[query] = place_id
+    if place_id:
+        _cache_write(path, place_id)
     return place_id
 
 
 def _fetch_boundary(categories: str, place_id: str, key: str) -> dict[str, dict[str, Any]]:
-    """Page the Places API over a city boundary; each place is returned once."""
+    """Page the Places API over a city boundary; each place is returned once.
+
+    The complete result (all pages) is cached as one unit, so a cache hit can
+    never mix pages from two different days.
+    """
+    path = _cache_path('places', categories, place_id)
+    cached = _cache_read(path, _PLACES_TTL_S)
+    if cached is not None:
+        print(f'  geoapify: using cached result ({len(cached)} places, < 24 h old; '
+              '--no-cache to refetch).')
+        return cached
     out: dict[str, dict[str, Any]] = {}
     offset = 0
     for _ in range(_MAX_PAGES):
@@ -130,6 +197,7 @@ def _fetch_boundary(categories: str, place_id: str, key: str) -> dict[str, dict[
             if pid and pid not in out:
                 out[pid] = f
         if len(feats) < _LIMIT:
+            _cache_write(path, out)
             return out
         offset += _LIMIT
     print(f'  geoapify: WARNING hit pagination guard ({_MAX_PAGES} pages) - '
@@ -170,7 +238,7 @@ def fetch_geoapify(city: CityDef, dataset_id: str) -> dict[str, Any]:
         if lon is None or lat is None:
             continue
         features.append(make_feature(
-            f'geoapify/{pid}', p.get('name'), canonical, lon, lat,
+            f'geoapify/{_short_id(pid)}', p.get('name'), canonical, lon, lat,
             {
                 'housenumber': p.get('housenumber', ''),
                 'street': p.get('street', ''),

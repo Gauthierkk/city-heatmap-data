@@ -18,17 +18,16 @@ import time
 from pathlib import Path
 
 from .cities import CITIES, city_by_id
-from .providers import PROVIDER_NAMES, providers_for
-from .providers.overpass import DATASETS, dataset_by_id
+from .providers import PROVIDER_NAMES, geoapify, providers_for
 from .providers.boundary import fetch_boundary
-from .providers.trees import fetch_trees, to_columnar
+from .providers.overpass import DATASETS, dataset_by_id
+from .providers.pharmacies import fetch_pharmacies
 from .providers.transit import fetch_transit
 from .providers.transit_lines import fetch_transit_lines
-from .providers.pharmacies import fetch_pharmacies
+from .providers.trees import fetch_trees, to_columnar
 from .transform.aggregate import aggregate
 from .transform.clip import clip_to_geometry, load_boundary_geometry
 from .transform.geojson_io import check_guard, print_counts, write_geojson
-
 
 # Default output dirs: local folders under data/ at the repo root. Resolved to
 # absolute paths so the write target is unambiguous regardless of the process's
@@ -77,19 +76,25 @@ def _is_fetch_blocked(city_id: str, force: bool) -> bool:
     return True
 
 
+def _entry_count(data: dict) -> int:
+    """Number of places in an output file, whatever its shape.
+
+    Trees ship columnar (no `features`): one `speciesIndex` entry per tree in
+    both `trees-columnar-v1` and `-v2`. Every other layer is a FeatureCollection.
+    """
+    return len(data.get('features') or data.get('speciesIndex') or [])
+
+
 def _check_drop_guard(merged_geojson: dict, out_file: Path, city_id: str, dataset_id: str) -> None:
     """Refuse to write if the new total dropped below 70 % of the committed file."""
     if not out_file.exists():
         return  # no committed baseline - nothing to check
     try:
-        existing = json.loads(out_file.read_text())
-        # Trees ship as `trees-columnar-v1` (no `features`; one entry per
-        # coordinate); every other layer is a FeatureCollection.
-        existing_count = len(existing.get('features') or existing.get('coordinates') or [])
+        existing_count = _entry_count(json.loads(out_file.read_text()))
     except Exception:
         return  # can't read existing file - skip guard
 
-    new_count = len(merged_geojson.get('features') or merged_geojson.get('coordinates') or [])
+    new_count = _entry_count(merged_geojson)
     threshold = existing_count * _DROP_GUARD_FRACTION
     if new_count < threshold:
         print(
@@ -144,8 +149,16 @@ def _fetch_stores_one(
     selected = providers_for(dataset_id, allow, deny)
     print(f'Providers for {city_id}/{dataset_id}: {", ".join(p.name for p in selected) or "(none)"}')
 
+    # OSM is the comprehensive backbone: nothing is written without it. It runs
+    # first (registry order), and a missing / failed / empty OSM result stops the
+    # round before any other provider is called - Geoapify calls are billed, so
+    # do not pay for data that would be thrown away.
+    if not any(p.name == 'osm' for p in selected):
+        print(f'Refusing to fetch {city_id}/{dataset_id}: the osm provider is required.',
+              file=sys.stderr)
+        sys.exit(1)
+
     collections = []
-    osm_ok = False
     for provider in selected:
         try:
             fc = provider.fetch(city, dataset_id)
@@ -153,15 +166,13 @@ def _fetch_stores_one(
             # A secondary provider failing is non-fatal - log and carry on so the
             # run still produces data from the others.
             print(f'Warning: provider "{provider.name}" failed: {exc}', file=sys.stderr)
-            continue
-        collections.append(fc)
-        if provider.name == 'osm' and fc.get('features'):
-            osm_ok = True
-
-    # OSM is the comprehensive backbone - its min-features guard still applies.
-    if not osm_ok:
-        print(f'Refusing to write {city_id}/{dataset_id}: OSM returned no data.', file=sys.stderr)
-        sys.exit(1)
+            fc = None
+        if provider.name == 'osm' and not (fc and fc.get('features')):
+            print(f'Refusing to write {city_id}/{dataset_id}: OSM returned no data.',
+                  file=sys.stderr)
+            sys.exit(1)
+        if fc is not None:
+            collections.append(fc)
 
     # Fitness types (gym/yoga/...) are alternate labels for one venue, so match
     # across types there; food types are distinct categories, so require same type.
@@ -202,6 +213,8 @@ def cmd_fetch_stores(args: argparse.Namespace) -> None:
         deny.add('geoapify')
     if getattr(args, 'no_sirene', False):
         deny.add('sirene')
+    if getattr(args, 'no_cache', False):
+        geoapify.CACHE_ENABLED = False
 
     if args.all:
         # All cities × datasets with a polite ~10 s sleep between provider rounds
@@ -270,7 +283,7 @@ def cmd_fetch_trees(args: argparse.Namespace) -> None:
     _check_drop_guard(fc, out_file, city_id, 'trees')
 
     print(f'Fetched {len(fc["features"])} trees for {city_id}')
-    # Ship the compact `trees-columnar-v1` shape (species lookup table + parallel
+    # Ship the compact `trees-columnar-v2` shape (species lookup table + parallel
     # coordinate/index arrays), ~5–7× smaller than the FeatureCollection the
     # clip + guards above operate on. See providers/trees.py:to_columnar.
     write_geojson(to_columnar(fc), str(out_file))
@@ -431,6 +444,12 @@ def build_parser() -> argparse.ArgumentParser:
         action='store_true',
         default=False,
         help='Skip the SIRENE provider (Paris-only food/fitness enrichment from data.gouv).',
+    )
+    p_stores.add_argument(
+        '--no-cache',
+        action='store_true',
+        default=False,
+        help='Ignore the 24 h on-disk cache of Geoapify results (.cache/) and query the API again.',
     )
     p_stores.add_argument(
         '--force',

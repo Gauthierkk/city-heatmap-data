@@ -3,6 +3,8 @@ __pycache__/
 logs/
 data/
 .refresh.lock/
+# Geoapify response cache (see fetcher/providers/geoapify.py)
+.cache/
 .venv/
 venv/
 # uv editable-install build artifact
