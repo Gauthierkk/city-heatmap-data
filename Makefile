@@ -112,6 +112,10 @@ pharmacies:
 clean-bounds:
 	$(PYTHON) bin/clean/clean-out-of-bounds.py
 
+## test: run the offline unit tests (no network, no API key)
+test:
+	$(PYTHON) -m unittest discover -s tests
+
 ## help: list available targets
 help:
 	@echo 'city-heatmap-data - make targets'
@@ -135,8 +139,9 @@ help:
 	@echo ''
 	@echo 'Maintenance:'
 	@echo '  make clean-bounds             drop committed places outside city polygons (no network)'
+	@echo '  make test                     run the offline unit tests'
 	@echo ''
 	@echo '  cities     : $(CITIES) (or all) - nyc, austin are deprecated; fetching them needs --force'
 	@echo '  categories : $(DATASETS) (or all)'
 
-.PHONY: help load boundary trees transit transit-lines pharmacies clean-bounds $(CITIES) $(DATASETS) all
+.PHONY: help test load boundary trees transit transit-lines pharmacies clean-bounds $(CITIES) $(DATASETS) all
