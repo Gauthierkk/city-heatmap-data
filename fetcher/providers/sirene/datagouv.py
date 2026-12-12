@@ -39,6 +39,10 @@ def _pick(resources: list[dict], title_marker: str | None) -> str:
             continue
         url = r.get('url')
         if url:
+            # The URL is spliced into a DuckDB SQL string (read_parquet('...')),
+            # and it comes from a remote API: accept plain https URLs only.
+            if not url.startswith('https://') or "'" in url or '\\' in url:
+                raise RuntimeError('Unexpected Parquet resource URL from data.gouv.fr.')
             return url
     raise RuntimeError(
         f'No matching Parquet resource found (title marker: {title_marker!r}).'
