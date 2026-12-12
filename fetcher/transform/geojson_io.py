@@ -107,11 +107,21 @@ def print_counts(geojson: dict[str, Any], city_id: str, dataset_id: str) -> None
 
 
 def write_geojson(geojson: dict[str, Any], out_path: str) -> None:
-    """Serialise to compact JSON and write to out_path, creating directories as needed."""
+    """Serialise to compact JSON and write to out_path, creating directories as needed.
+
+    The write is atomic (temp file in the same folder, then rename): a crash or a
+    full disk mid-write can never leave a truncated file over the good one.
+    """
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     compact = json.dumps(geojson, separators=(',', ':'), ensure_ascii=False)
-    with open(out_path, 'w', encoding='utf-8') as fh:
-        fh.write(compact)
+    tmp_path = f'{out_path}.tmp'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as fh:
+            fh.write(compact)
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
     print(f'Wrote {out_path}')
