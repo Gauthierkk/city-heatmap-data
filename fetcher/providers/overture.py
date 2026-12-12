@@ -10,29 +10,57 @@ fetcher/README.md for full dependency notes.
 
 from __future__ import annotations
 
+import re
 import sys
+import urllib.request
 from typing import Any
 
 from ..cities import CityDef
 from ..duckdb_io import connect, require_duckdb, sql_str_list
+from ..http import USER_AGENT
 from ..transform.geojson_io import make_feature
 
 # ---------------------------------------------------------------------------
-# Release pin - bump deliberately when a newer Overture release is available.
-# Current: 2026-05-20.0
+# Release - resolved at run time. Overture publishes monthly and keeps only the
+# latest releases in the bucket (about 60 days), so a hardcoded pin goes stale
+# and the provider then fails with "No files found". The newest release is read
+# from the public bucket listing; the pin below is only the fallback when that
+# listing cannot be read.
 # ---------------------------------------------------------------------------
-OVERTURE_RELEASE = "2026-05-20.0"
+OVERTURE_RELEASE = "2026-11-18.0"
 
-_S3_PATH = (
-    f"s3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}"
-    "/theme=places/type=place/*"
+_BUCKET_LISTING = (
+    'https://overturemaps-us-west-2.s3.amazonaws.com/'
+    '?list-type=2&prefix=release/&delimiter=/'
 )
+_RELEASE_RE = re.compile(r'<Prefix>release/(\d{4}-\d{2}-\d{2}\.\d+)/</Prefix>')
+
+
+def latest_release() -> str:
+    """Newest Overture release in the public bucket, or the pinned fallback."""
+    try:
+        req = urllib.request.Request(_BUCKET_LISTING, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            releases = _RELEASE_RE.findall(resp.read().decode())
+    except Exception as exc:
+        print(f'  overture: could not list releases ({exc}); using {OVERTURE_RELEASE}.',
+              file=sys.stderr)
+        return OVERTURE_RELEASE
+    # The strict pattern above also keeps the value safe to splice into SQL.
+    return max(releases, default=OVERTURE_RELEASE)
+
+
+def _s3_path(release: str) -> str:
+    return f"s3://overturemaps-us-west-2/release/{release}/theme=places/type=place/*"
+
 
 # Confidence threshold: places below this score are excluded.
 OVERTURE_CONFIDENCE_MIN = 0.7
 
 # ---------------------------------------------------------------------------
 # Category mapping - validated by prototype query against Austin, Paris, NYC.
+# Matched on `taxonomy.primary` (it replaced `categories.primary`, removed from
+# the schema in the late-2026 releases; most category names carried over).
 #
 # Excluded (validated junk - city-agnostic rules):
 #   fitness_trainer           - personal trainers, not venues
@@ -54,6 +82,7 @@ _CATEGORY_TO_TYPE: dict[str, str] = {
     "taekwondo_club":          "martial_arts",
     "karate_club":             "martial_arts",
     "dance_school":            "dance",
+    "dance_studio":            "dance",   # dance_school was renamed in the 2026 taxonomy
     "rock_climbing_gym":       "climbing",
     "rock_climbing_spot":      "climbing",
 }
@@ -64,7 +93,7 @@ _QUERY_TMPL = """\
 SELECT
     id,
     names.primary                          AS name,
-    categories.primary                     AS overture_category,
+    taxonomy.primary                       AS overture_category,
     confidence,
     ST_X(geometry)                         AS lon,
     ST_Y(geometry)                         AS lat,
@@ -76,7 +105,8 @@ WHERE bbox.xmin >= {min_lon}
   AND bbox.xmax <= {max_lon}
   AND bbox.ymin >= {min_lat}
   AND bbox.ymax <= {max_lat}
-  AND categories.primary IN ({cat_list})
+  AND taxonomy.primary IN ({cat_list})
+  AND (operating_status IS NULL OR operating_status != 'permanently_closed')
   AND confidence >= {confidence}
   AND names.primary IS NOT NULL
   AND names.primary != ''
@@ -98,9 +128,10 @@ def fetch_overture(city: CityDef, dataset_id: str = 'fitness') -> dict[str, Any]
 
     duckdb = require_duckdb('Overture')
 
+    release = latest_release()
     min_lon, min_lat, max_lon, max_lat = city.bbox
     query = _QUERY_TMPL.format(
-        s3_path=_S3_PATH,
+        s3_path=_s3_path(release),
         min_lon=min_lon,
         min_lat=min_lat,
         max_lon=max_lon,
@@ -110,7 +141,7 @@ def fetch_overture(city: CityDef, dataset_id: str = 'fitness') -> dict[str, Any]
     )
 
     print(
-        f'Querying Overture {OVERTURE_RELEASE} - {city.id} fitness '
+        f'Querying Overture {release} - {city.id} fitness '
         f'(conf≥{OVERTURE_CONFIDENCE_MIN}) ...'
     )
 
