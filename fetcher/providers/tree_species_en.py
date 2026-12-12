@@ -250,7 +250,6 @@ _FR_TO_EN: dict[str, str] = {
     'Seringas': 'Mock orange',
     'Abelia': 'Abelia',
     'Mimosa': 'Mimosa',
-    'Faux-cyprès': 'False cypress',
 }
 
 # Cultivar/clone suffix stripped before lookup: a SPACE-separated quoted token at
