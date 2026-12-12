@@ -37,6 +37,9 @@ trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 # --- Regenerate all store data into the local data/ folder --------------------
 echo "--- fetching all cities x datasets → $DATA_DIR ---"
 cd "$SCRIPT_DIR"
-python3 -m fetcher fetch-stores --all --out-dir "$DATA_DIR"
+# Prefer the project virtualenv (it holds duckdb); fall back to system python3.
+PYTHON="python3"
+[ -x "$SCRIPT_DIR/.venv/bin/python" ] && PYTHON="$SCRIPT_DIR/.venv/bin/python"
+"$PYTHON" -m fetcher fetch-stores --all --out-dir "$DATA_DIR"
 
 echo "Done - data written to $DATA_DIR."
