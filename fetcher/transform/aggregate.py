@@ -33,9 +33,9 @@ from .geojson_io import ADDRESS_FIELDS, is_named
 # Max distance (m) for two features to be considered the same place.
 DEFAULT_RADIUS_M = 100.0
 
-# Spatial bucket size (degrees) - ~9 km at mid-latitudes; one bucket in each
-# direction covers the merge radius comfortably.
-_BUCKET_DEG = 0.1
+# Metres per degree of latitude, rounded DOWN (haversine_m gives ~111 195) so a
+# bucket is never narrower than the merge radius.
+_M_PER_DEG = 111_000.0
 
 
 # ---------------------------------------------------------------------------
@@ -67,10 +67,6 @@ def _names_match(n1: str | None, n2: str | None) -> bool:
     ta, tb = _tokens(a), _tokens(b)
     union = ta | tb
     return bool(union) and len(ta & tb) / len(union) >= 0.5
-
-
-def _bucket_key(lon: float, lat: float) -> tuple[int, int]:
-    return (int(math.floor(lon / _BUCKET_DEG)), int(math.floor(lat / _BUCKET_DEG)))
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +171,14 @@ def aggregate(
     # reshuffle from Overpass/Geoapify could churn the committed file week to week.
     all_features.sort(key=lambda f: f['properties']['id'])
 
+    # Spatial index of cluster anchors. Each bucket is one merge radius wide (in
+    # both axes, at the data's highest latitude), so the 3x3 block around a
+    # feature holds every anchor within `radius_m` and little else. The old
+    # fixed ~9 km buckets put a whole city in the block: O(n²) on big datasets.
+    max_abs_lat = max((abs(f['geometry']['coordinates'][1]) for f in all_features), default=0.0)
+    lat_deg = radius_m / _M_PER_DEG
+    lon_deg = lat_deg / max(math.cos(math.radians(min(max_abs_lat, 89.0))), 1e-6)
+
     clusters: list[list[dict[str, Any]]] = []
     index: dict[tuple[int, int], list[int]] = {}  # bucket -> cluster indices
 
@@ -182,24 +186,26 @@ def aggregate(
         lon, lat = feat['geometry']['coordinates']
         name = feat['properties'].get('name')
         shop = feat['properties'].get('shop')
-        bx, by = _bucket_key(lon, lat)
+        bx, by = math.floor(lon / lon_deg), math.floor(lat / lat_deg)
 
         joined = None
         if name:  # unnamed features never merge; always start their own cluster
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    for ci in index.get((bx + dx, by + dy), []):
-                        anchor = clusters[ci][0]
-                        if not cross_type and anchor['properties'].get('shop') != shop:
-                            continue  # same-type required
-                        a_lon, a_lat = anchor['geometry']['coordinates']
-                        if (haversine_m(lon, lat, a_lon, a_lat) <= radius_m
-                                and _names_match(name, anchor['properties'].get('name'))):
-                            joined = ci
-                            break
-                    if joined is not None:
-                        break
-                if joined is not None:
+            # Oldest matching cluster wins (lowest index = lowest anchor id), so
+            # the result does not depend on the bucket layout.
+            candidates = sorted(
+                ci
+                for dx in (-1, 0, 1)
+                for dy in (-1, 0, 1)
+                for ci in index.get((bx + dx, by + dy), ())
+            )
+            for ci in candidates:
+                anchor = clusters[ci][0]
+                if not cross_type and anchor['properties'].get('shop') != shop:
+                    continue  # same-type required
+                a_lon, a_lat = anchor['geometry']['coordinates']
+                if (haversine_m(lon, lat, a_lon, a_lat) <= radius_m
+                        and _names_match(name, anchor['properties'].get('name'))):
+                    joined = ci
                     break
 
         if joined is not None:
