@@ -216,6 +216,11 @@ pharmacies ⇒ refuse).
 - **`GEOAPIFY_KEY`** - required by the Geoapify provider. Put it in a repo-root
   `.env` (see `.env.example`) or export it. Get a free key at
   https://myprojects.geoapify.com/.
+- Geoapify calls are billed, so results are **cached on disk** in `.cache/geoapify/`
+  (gitignored, never holds the key): the city boundary id for 30 days, each full
+  places result for 24 h. A same-day re-run costs no credits. Pass
+  `fetch-stores --no-cache` to query the API again. Geoapify is also only called
+  after OSM returned data, because nothing is written without OSM.
 - Any provider whose dependency/key is missing is **skipped with a warning** (use
   `--no-overture` / `--no-geoapify` / `--providers` to control this explicitly);
   the run still proceeds on the others as long as OSM returns data.
