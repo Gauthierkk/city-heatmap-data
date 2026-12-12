@@ -59,37 +59,43 @@ is the single authoritative source, ~218k trees). It has its own
 `fetch-trees` command and provider (`providers/trees.py`, **not** registered in
 `ALL_PROVIDERS`), and shares only the boundary clip + writer.
 
-### Output format - `trees-columnar-v1` (contract with the front-end repo)
+### Output format - `trees-columnar-v2` (contract with the front-end repo)
 
 Trees do **not** ship as a GeoJSON FeatureCollection. With ~192k points the
 species strings repeat on every feature (e.g. "Plane tree" ~39k times), so a
 FeatureCollection bloats to ~36 MB and stalls the client on `JSON.parse` + GPU
-upload. Instead `trees.geojson` is a plain JSON object - `trees-columnar-v1` -
-that replaces the repeated strings with a species lookup table + integer index
-and drops the per-feature GeoJSON boilerplate by going columnar (~5–7× smaller,
-~5 MB). The front end detects this shape (the top-level `format` field / absence
-of `type: "FeatureCollection"`) and reads it instead of the FeatureCollection
-path. **This format is the contract between the two repos** - changing it
-requires a matching front-end change.
+upload. Instead `trees.geojson` is a plain JSON object - `trees-columnar-v2` -
+that replaces the repeated strings with a species lookup table + integer index,
+drops the per-feature GeoJSON boilerplate by going columnar, and stores the
+coordinates as sorted, delta-encoded integers (~1.3 MB raw, ~230 KB gzipped;
+the earlier `trees-columnar-v1` was 3.7 MB raw, ~910 KB gzipped). The front end
+detects this shape by the top-level `format` field and still reads v1 files.
+**This format is the contract between the two repos** - changing it requires a
+matching front-end change.
 
 ```jsonc
 {
-  "format": "trees-columnar-v1",
+  "format": "trees-columnar-v2",
+  "scale": 10000,                                      // coordinates = degrees × scale (4 dp, ~11 m)
   "species": [
     { "fr": "Platane",    "en": "Plane tree" },      // index 0 = most frequent
     { "fr": "Marronnier", "en": "Horse chestnut" },
     { "fr": "",           "en": "" }                  // trees with no recorded species
     /* ... ~235 distinct species ... */
   ],
-  "coordinates":  [[2.37049, 48.83139], /* ... */],   // [lng, lat], 5 dp (~1 m)
+  "lon":          [22551, 0, 0, 1, /* ... */],         // delta-encoded integers
+  "lat":          [488401, -3, 12, /* ... */],         // delta-encoded integers
   "speciesIndex": [0, 1, /* ... */]                    // indexes into `species`
 }
 ```
 
 - `species` is the **deduplicated** lookup table, each entry keeping both the
   French and English name, **sorted by frequency** (index 0 = most common).
-- `coordinates[i]` and `speciesIndex[i]` are **parallel** arrays of equal length
-  (one entry per tree); `speciesIndex[i]` indexes into `species`.
+- `lon[i]`, `lat[i]` and `speciesIndex[i]` are **parallel** arrays of equal
+  length (one entry per tree); `speciesIndex[i]` indexes into `species`.
+- Trees are sorted by (lon, lat, species). `lon[0]` / `lat[0]` are absolute;
+  each later entry is the **difference from the previous tree**. Tree `i` is at
+  `sum(lon[0..i]) / scale`, `sum(lat[0..i]) / scale`.
 - Trees with no recorded species (~3.4k) share **one real table entry**
   `{ "fr": "", "en": "" }` - there is no sentinel; every tree has a valid index.
 - Indices are only **stable within a single generated file** - they may renumber
@@ -103,13 +109,13 @@ no settled English form fall back to the French name.
 
 Internally `fetch_trees` builds a FeatureCollection (the shape the boundary clip +
 guards operate on) and `providers/trees.py:to_columnar` collapses it to
-`trees-columnar-v1` just before writing.
+`trees-columnar-v2` just before writing.
 
 The export is **clipped to the committed Paris boundary** (dropping the
 Paris-owned cemeteries - Pantin, Bagneux, Thiais - that sit outside the admin
 polygon), guarded against a partial fetch (`< 150k` trees ⇒ refuse), and written
-to `<city>/trees.geojson` (~192k points at 5 dp precision). **Paris-only** -
-every other city emits an empty `trees-columnar-v1` object.
+to `<city>/trees.geojson` (~192k points at 4 dp precision). **Paris-only** -
+every other city emits an empty `trees-columnar-v2` object.
 
 ## Public transit (separate pipeline)
 
@@ -271,7 +277,7 @@ Nested per city - `<out-dir>/<city>/<name>.geojson`:
 | `fetch-stores <city> food` | `<city>/food.geojson` |
 | `fetch-stores <city> fitness` | `<city>/fitness.geojson` |
 | `fetch-boundary <city>` | `<city>/boundary.geojson` |
-| `fetch-trees paris` | `<city>/trees.geojson` (`trees-columnar-v1`: species table + parallel coord/index arrays, Paris-only) |
+| `fetch-trees paris` | `<city>/trees.geojson` (`trees-columnar-v2`: species table + parallel delta-encoded coord/index arrays, Paris-only) |
 | `fetch-transit paris` | `<city>/transit.geojson` (FeatureCollection, Paris-only) |
 | `fetch-transit-lines paris` | `<city>/transit-lines.geojson` (LineString network coloured per line, Paris-only) |
 | `fetch-pharmacies paris` | `<city>/pharmacy.geojson` (FeatureCollection, `shop=pharmacy`, Paris-only) |
