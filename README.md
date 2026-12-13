@@ -69,9 +69,11 @@ transit-lines and pharmacies are wired to Paris / Île-de-France datasets only.
   Paris open-data layers are stdlib-only.
 - **`duckdb`** - only for the Overture (fitness) and SIRENE providers; installed
   by `uv sync`. Skip with `--no-overture` / `--no-sirene`.
-- **`GEOAPIFY_KEY`** - only for the Geoapify provider; put it in `.env` (copy
-  `.env.example`) or export it. Skip with `--no-geoapify`. Free key:
-  <https://myprojects.geoapify.com/>.
+- **`GEOAPIFY_KEY`** - only for the Geoapify provider; read from the environment.
+  The value is in Bitwarden Secrets Manager: run the fetcher as
+  `with-secrets uv run city-heatmap-fetch ...`. A repo-root `.env` (copy
+  `.env.example`) also works; do not commit it. Skip with `--no-geoapify`.
+  Free key: <https://myprojects.geoapify.com/>.
 
 Any provider whose key/dependency is missing is **skipped with a warning**; the
 run still proceeds as long as OSM (the backbone) returns data.
